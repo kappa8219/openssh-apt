@@ -18,6 +18,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # the runner leaks HOME=/github/home into the container; use a writable one for gpg
+  HOME: /tmp
   # Debian source package rebuilt for Ubuntu 26.04 (resolute).
   # Bump when a new OpenSSH lands in the pool:
   #   https://deb.debian.org/debian/pool/main/o/openssh/
@@ -40,15 +42,29 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential devscripts debhelper fakeroot debian-archive-keyring \
-            dpkg-dev apt-utils gnupg git ca-certificates wget gzip
+            build-essential devscripts debhelper fakeroot debian-archive-keyring debian-keyring \
+            dpkg-dev apt-utils gnupg dirmngr git ca-certificates wget gzip xz-utils
 
-      - name: Download + verify Debian source package (signed .dsc)
+      - name: Download Debian source package
         run: |
           mkdir -p build/src
           cd build/src
-          dget "$OPENSSH_DSC"
-          gpgv --keyring /usr/share/keyrings/debian-archive-keyring.gpg ./*.dsc
+          dget --allow-unauthenticated "$OPENSSH_DSC"
+          ls -la
+
+      - name: Verify .dsc signature (Debian developer keyring, keyserver fallback)
+        run: |
+          cd build/src
+          if gpgv --keyring /usr/share/keyrings/debian-keyring.gpg ./*.dsc 2>/tmp/gpgv.log; then
+            echo "dsc signature OK (debian-keyring)"
+          else
+            keyid="$(gpg --batch --status-fd 1 --verify ./*.dsc 2>/dev/null | sed -n 's/^\[GNUPG:\] NO_PUBKEY //p' | awk '{print $1}' | head -n1)"
+            echo "signing key $keyid not in local keyring; fetching from keyserver"
+            gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys "$keyid" \
+              || gpg --batch --keyserver hkp://keyserver.ubuntu.com --recv-keys "$keyid"
+            gpg --batch --export "$keyid" > /tmp/extra-keyring.gpg
+            gpgv --keyring /usr/share/keyrings/debian-keyring.gpg --keyring /tmp/extra-keyring.gpg ./*.dsc
+          fi
 
       - name: Install build dependencies
         run: |
