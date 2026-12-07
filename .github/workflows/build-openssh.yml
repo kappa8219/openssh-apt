@@ -1,0 +1,136 @@
+name: Build OpenSSH APT repo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-openssh.yml"
+      - "keyring.asc"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+env:
+  # Debian source package rebuilt for Ubuntu 26.04 (resolute).
+  # Bump when a new OpenSSH lands in the pool:
+  #   https://deb.debian.org/debian/pool/main/o/openssh/
+  OPENSSH_DSC: "https://deb.debian.org/debian/pool/main/o/openssh/openssh_10.6p2-1~bpo13+1.dsc"
+  OPENSSH_SRC_DIR: "openssh-10.6p2"
+  APT_SUITE: "stable"
+  APT_COMPONENT: "main"
+  APT_ARCH: "amd64"
+
+jobs:
+  build:
+    name: Build .debs + signed APT metadata
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tooling
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential devscripts debhelper fakeroot debian-archive-keyring \
+            dpkg-dev apt-utils gnupg git ca-certificates wget gzip
+
+      - name: Download + verify Debian source package (signed .dsc)
+        run: |
+          mkdir -p build/src
+          cd build/src
+          dget "$OPENSSH_DSC"
+          gpgv --keyring /usr/share/keyrings/debian-archive-keyring.gpg ./*.dsc
+
+      - name: Install build dependencies
+        run: |
+          cd "build/src/$OPENSSH_SRC_DIR"
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get build-dep -y .
+
+      - name: Build binary .debs
+        run: |
+          cd "build/src/$OPENSSH_SRC_DIR"
+          dpkg-buildpackage -us -uc -b
+          ls -la ../*.deb
+
+      - name: Assemble APT repository layout
+        run: |
+          mkdir -p "build/repo/pool/$APT_COMPONENT/o/openssh"
+          mkdir -p "build/repo/dists/$APT_SUITE/$APT_COMPONENT/binary-$APT_ARCH"
+          cp build/src/*.deb "build/repo/pool/$APT_COMPONENT/o/openssh/"
+          cp keyring.asc build/repo/
+          cd build/repo
+          dpkg-scanpackages --arch "$APT_ARCH" pool > "dists/$APT_SUITE/$APT_COMPONENT/binary-$APT_ARCH/Packages"
+          gzip -9 -k "dists/$APT_SUITE/$APT_COMPONENT/binary-$APT_ARCH/Packages"
+          apt-ftparchive \
+            -o "APT::FTPArchive::Release::Origin=kappa8219 openssh-apt" \
+            -o "APT::FTPArchive::Release::Label=kappa8219 openssh-apt" \
+            -o "APT::FTPArchive::Release::Suite=$APT_SUITE" \
+            -o "APT::FTPArchive::Release::Codename=$APT_SUITE" \
+            -o "APT::FTPArchive::Release::Components=$APT_COMPONENT" \
+            -o "APT::FTPArchive::Release::Architectures=$APT_ARCH" \
+            -o "APT::FTPArchive::Release::Description=OpenSSH 10.6 for Ubuntu 26.04 (resolute), rebuilt from Debian's signed source" \
+            release "dists/$APT_SUITE" > "dists/$APT_SUITE/Release"
+
+      - name: Import repo signing key from secrets
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          gpg --batch --list-secret-keys
+
+      - name: Sign Release -> InRelease and Release.gpg
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/ {print $5; exit}')"
+          cd build/repo
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
+            --local-user "$KEY_ID" --armor --detach-sign \
+            --output "dists/$APT_SUITE/Release.gpg" "dists/$APT_SUITE/Release"
+          gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
+            --local-user "$KEY_ID" --clearsign \
+            --output "dists/$APT_SUITE/InRelease" "dists/$APT_SUITE/Release"
+
+      - name: Sanity-check the signed metadata
+        run: |
+          cd build/repo
+          gpg --batch --verify "dists/$APT_SUITE/InRelease"
+          gpg --batch --verify "dists/$APT_SUITE/Release.gpg" "dists/$APT_SUITE/Release"
+          grep -E '^(Package|Version|Architecture):' "dists/$APT_SUITE/$APT_COMPONENT/binary-$APT_ARCH/Packages"
+
+      - name: Upload .debs as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openssh-10.6-debs
+          path: build/src/*.deb
+          retention-days: 30
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload APT repo as Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/repo
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
