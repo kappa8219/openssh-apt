@@ -47,32 +47,9 @@ apt policy openssh-server   # should show 1:10.6p2-... from the openssh-apt sour
   socket-activated `ssh.service` keeps working with the rebuilt binaries.
 - Test in a VM/container before pointing production hosts at the repo.
 
-## How it works
-
-`.github/workflows/build-openssh.yml` runs in an `ubuntu:26.04` container and:
-
-1. downloads Debian's **signed** `openssh_10.6p2-1~bpo13+1.dsc` from `deb.debian.org` and verifies
-   it with `debian-archive-keyring` (`dget` + `gpgv`),
-2. `apt-get build-dep` + `dpkg-buildpackage -us -uc -b` to produce `.deb`s against resolute libraries,
-3. assembles `pool/` + `dists/stable/` with `dpkg-scanpackages` and `apt-ftparchive`,
-4. signs `Release` into `InRelease` and `Release.gpg` with the repo key held in the Actions secrets
-   `GPG_PRIVATE_KEY` / `GPG_PASSPHRASE`,
-5. publishes the repo to GitHub Pages (`https://kappa8219.github.io/openssh-apt/`).
-
-The `.deb`s are also kept as a workflow artifact (`openssh-10.6-debs`) for 30 days.
-
 ### Shipping a new OpenSSH release
 
 Update `OPENSSH_DSC` (and `OPENSSH_SRC_DIR` if the upstream version changes) at the top of
 `.github/workflows/build-openssh.yml`, picking the `.dsc` from
 <https://deb.debian.org/debian/pool/main/o/openssh/>, then push to `main` or run the workflow
 manually (*Actions → Build OpenSSH APT repo → Run workflow*).
-
-## Security model
-
-- The private key exists **only** as the `GPG_PRIVATE_KEY` repo secret; the public key is
-  `keyring.asc` in this repo and served at `/keyring.asc`.
-- Anyone with write access to this repo (or who can steal the secrets) can sign packages that
-  subscribed hosts will trust. Keep the repo protected, enable 2FA, and audit Actions runs.
-- Clients verify signatures via `Signed-By`, so a compromised Pages deploy alone cannot push
-  unsigned metadata.
